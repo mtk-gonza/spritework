@@ -1,0 +1,21 @@
+# Dependencias
+node_modules/
+
+# Salidas de compilación
+out/
+dist/
+*.tsbuildinfo
+
+# Artefactos de pruebas locales
+tmp-test/
+*.log
+
+# Entorno
+.env
+.env.*
+!.env.example
+
+# Sistema
+Thumbs.db
+desktop.ini
+.DS_Store
