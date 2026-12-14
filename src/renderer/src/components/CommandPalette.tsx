@@ -25,6 +25,108 @@ import {
 import { useAppStore, type ToolId } from '../store/useAppStore'
 import { Kbd } from './ui'
 import { cn } from '../lib/utils'
+import { FLAG_INFO, FLAG_NAMES, type FlagName } from '@shared/tibia/core/index.ts'
+
+function parseRanges(input: string): number[] {
+  const out: number[] = []
+  for (const part of input.split(/[;,\s]+/)) {
+    if (!part) continue
+    const match = /^(\d+)(?:-(\d+))?$/.exec(part)
+    if (!match) continue
+    const from = Number(match[1])
+    const to = match[2] ? Number(match[2]) : from
+    if (to < from || to - from > 5000) continue
+    for (let id = from; id <= to; id++) out.push(id)
+    if (out.length > 5000) break
+  }
+  return [...new Set(out)].slice(0, 5000)
+}
+
+function normalizeFlagName(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9]/g, '')
+}
+
+function resolveFlag(value: string): FlagName | undefined {
+  const target = normalizeFlagName(value)
+  return FLAG_NAMES.find(
+    (name) => normalizeFlagName(name) === target || normalizeFlagName(FLAG_INFO[name].label) === target,
+  )
+}
+
+function defaultValue(flag: FlagName): unknown {
+  const info = FLAG_INFO[flag]
+  if (info.kind === 'bool') return true
+  if (info.kind === 'u16') return flag === 'ground' ? 100 : flag === 'minimap' ? 0 : 1
+  if (info.kind === 'light') return { level: 6, color: 215 }
+  if (info.kind === 'offset') return { x: 8, y: 8 }
+  return undefined
+}
+
+/** Text commands for editing many items at once, e.g. `set stackable on 100-120, 305`. */
+function buildDslCommand(query: string, state: ReturnType<typeof useAppStore.getState>): Command | null {
+  const text = query.trim()
+  if (!text) return null
+
+  let match = /^(?:select|seleccionar)\s+(.+)$/i.exec(text)
+  if (match) {
+    const ids = parseRanges(match[1])
+    if (!ids.length || !state.project) return null
+    return {
+      id: 'dsl-select',
+      label: `Seleccionar ${ids.length} elemento(s)`,
+      hint: 'comando',
+      icon: Layers,
+      run: () => {
+        state.selectThing(state.category, ids[0], false)
+        state.setMulti(ids)
+      }
+    }
+  }
+
+  match = /^(?:go\s+to|ir\s+a|goto)\s+(\d+)$/i.exec(text)
+  if (match) {
+    const id = Number(match[1])
+    return {
+      id: 'dsl-goto',
+      label: `Ir a ${state.category} ${id}`,
+      hint: 'comando',
+      icon: Search,
+      run: () => state.focusThing(state.category, id)
+    }
+  }
+
+  match = /^(set|unset|activar|desactivar)\s+([^\s]+)(?:\s+(?:on|en)\s+(.+))?$/i.exec(text)
+  if (!match) return null
+  const enable = /^(set|activar)$/i.test(match[1])
+  const flag = resolveFlag(match[2])
+  if (!flag) return null
+  const ids = match[3] ? parseRanges(match[3]) : []
+  if (match[3] && !ids.length) return null
+  const value = defaultValue(flag)
+  if (value === undefined) return null
+  const targets = ids.length ? ids : state.multiIds.length ? state.multiIds : state.selection ? [state.selection.id] : []
+  if (!targets.length) {
+    return {
+      id: 'dsl-no-targets',
+      label: 'Selecciona elementos o indica ids (ej. 100-120, 305)',
+      hint: 'comando',
+      icon: Layers,
+      run: () => state.notify('Escribe los ids: set stackable on 100-120, 305', 'error')
+    }
+  }
+  const label = `${enable ? 'Activar' : 'Desactivar'} ${FLAG_INFO[flag].label} en ${targets.length} elemento(s)`
+  return {
+    id: 'dsl-flag',
+    label,
+    hint: 'comando',
+    icon: Layers,
+    run: () =>
+      state.bulkMutate(label, (thing) => {
+        if (enable) (thing.flags as Record<string, unknown>)[flag] = value
+        else delete (thing.flags as Record<string, unknown>)[flag]
+      }, ids.length ? ids : undefined)
+  }
+}
 
 interface Command {
   id: string
@@ -94,9 +196,10 @@ export function CommandPalette() {
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
-    if (!q) return commands
-    return commands.filter((command) => command.label.toLowerCase().includes(q))
-  }, [commands, query])
+    const dsl = buildDslCommand(query, store.getState())
+    const list = !q ? commands : commands.filter((command) => command.label.toLowerCase().includes(q))
+    return dsl ? [dsl, ...list] : list
+  }, [commands, query, store])
 
   useEffect(() => {
     if (open) {
