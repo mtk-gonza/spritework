@@ -16,11 +16,13 @@ export function ExportTool() {
   const exportAnimation = useAppStore((s) => s.exportAnimation)
   const exportSheetsZip = useAppStore((s) => s.exportSheetsZip)
   const exportCwm = useAppStore((s) => s.exportCwm)
+  const convertToAssets = useAppStore((s) => s.convertToAssets)
   const [includeClient, setIncludeClient] = useState(true)
   const [includeSprites, setIncludeSprites] = useState(true)
   const [sheetCategory, setSheetCategory] = useState<ThingCategory>('item')
   const [cwmSize, setCwmSize] = useState(64)
   const [animationScale, setAnimationScale] = useState(1)
+  const [assetsVersion, setAssetsVersion] = useState(1287)
 
   if (!project || !meta) return null
   const selectedId = multiIds[0] ?? (selection?.category === category ? selection.id : undefined)
@@ -128,6 +130,36 @@ export function ExportTool() {
           <Badge tone={meta.hasHiRes ? 'good' : 'neutral'}>{meta.hasHiRes ? 'CWM cargado' : 'Sin hi-res'}</Badge>
           <span className="text-[10.5px] text-dim">{project.spr.count} sprites</span>
         </div>
+      </Section>
+
+      <Section title="Tibia 11+ · assets">
+        <p className="text-[11px] leading-relaxed text-muted">
+          Convierte este cliente <span className="font-mono text-fg">.dat/.spr</span> en una carpeta de assets moderna:
+          <span className="font-mono text-fg"> appearances.dat</span>, <span className="font-mono text-fg">catalog-content.json</span>{' '}
+          y hojas <span className="font-mono text-fg">.bmp.lzma</span>. Los elementos grandes se recomponen en sprites de 64,
+          96 y 128 px.
+        </p>
+        <div className="mt-2 flex items-end gap-2">
+          <div className="w-36">
+            <Field label="Versión destino">
+              <Select value={assetsVersion} onChange={(e) => setAssetsVersion(Number(e.target.value))} className="h-8">
+                <option value={1100}>11.00</option>
+                <option value={1287}>12.87</option>
+                <option value={1310}>13.10</option>
+                <option value={1340}>13.40</option>
+                <option value={1411}>14.11</option>
+                <option value={1501}>15.01</option>
+                <option value={1510}>15.10</option>
+              </Select>
+            </Field>
+          </div>
+          <Button disabled={project.isAssets} onClick={() => void convertToAssets(assetsVersion)}>
+            <Package className="size-4" /> Convertir a assets 11+
+          </Button>
+        </div>
+        {project.isAssets && (
+          <p className="mt-2 text-[10.5px] text-dim">Este cliente ya está abierto como assets: guarda con Ctrl+S para escribir appearances.dat y las hojas nuevas.</p>
+        )}
       </Section>
 
       <Section title="Resumen del cliente">

@@ -23,6 +23,8 @@ const api = {
     open: (dir: string) => ipcRenderer.invoke('client:open', dir),
     read: (files: unknown) => ipcRenderer.invoke('client:read', files),
     save: (payload: unknown) => ipcRenderer.invoke('client:save', payload),
+    saveAssets: (payload: unknown) => ipcRenderer.invoke('client:saveAssets', payload),
+    readSheet: (dir: string, file: string) => ipcRenderer.invoke('assets:readSheet', { dir, file }),
     resolveDropped: (paths: string[]) => ipcRenderer.invoke('client:resolveDropped', paths)
   },
   dialog: {

@@ -1,6 +1,6 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, shell } from 'electron'
 import { promises as fs, existsSync, readdirSync } from 'node:fs'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -10,11 +10,17 @@ if (process.env['SPRITEWORK_DEBUG']) {
 }
 
 interface ClientFiles {
+  kind: 'dat' | 'assets'
   dir: string
+  /** Tibia.dat, or appearances.dat for assets clients. */
   datPath: string
+  /** Tibia.spr, or catalog-content.json for assets clients. */
   sprPath: string
   cwmPath?: string
   exePath?: string
+  assetsDir?: string
+  appearancesPath?: string
+  catalogPath?: string
 }
 
 interface RecentEntry {
@@ -90,17 +96,29 @@ function resolveClient(dir: string): ClientFiles | { error: string } {
   const spr = findFileCaseInsensitive(dir, 'tibia.spr')
   const cwm = findFileCaseInsensitive(dir, 'tibia.cwm')
   const exe = findFileCaseInsensitive(dir, 'tibia.exe')
-  if (!dat || !spr) {
-    const hasAssets = existsSync(join(dir, 'assets', 'catalog-content.json'))
-    if (hasAssets) {
+  if (dat && spr) {
+    return { kind: 'dat', dir, datPath: dat, sprPath: spr, cwmPath: cwm, exePath: exe }
+  }
+  // Tibia 11+ `.assets` folder (either the client folder or the assets folder itself).
+  const candidates = [join(dir, 'assets'), dir, join(dir, '..')]
+  for (const assetsDir of candidates) {
+    const catalog = findFileCaseInsensitive(assetsDir, 'catalog-content.json')
+    const appearances = findFileCaseInsensitive(assetsDir, 'appearances.dat')
+    if (catalog && appearances) {
       return {
-        error:
-          'Esta carpeta contiene los assets modernos de Tibia 11+ (catalog-content.json). La carga de .assets todavía está en desarrollo; usa un data pack .dat/.spr.'
+        kind: 'assets',
+        dir,
+        datPath: appearances,
+        sprPath: catalog,
+        cwmPath: cwm,
+        exePath: exe,
+        assetsDir,
+        appearancesPath: appearances,
+        catalogPath: catalog
       }
     }
-    return { error: `No se encontraron Tibia.dat y Tibia.spr en ${dir}` }
   }
-  return { dir, datPath: dat, sprPath: spr, cwmPath: cwm, exePath: exe }
+  return { error: `No se encontraron Tibia.dat/Tibia.spr ni assets (appearances.dat + catalog-content.json) en ${dir}` }
 }
 
 function createWindow(): void {
@@ -249,17 +267,80 @@ ipcMain.handle('client:open', async (_event, dir: string) => {
 })
 
 ipcMain.handle('client:read', async (_event, files: ClientFiles) => {
+  if (files.kind === 'assets') {
+    const [appearances, catalog, cwm] = await Promise.all([
+      fs.readFile(files.appearancesPath ?? files.datPath),
+      fs.readFile(files.catalogPath ?? files.sprPath, 'utf8'),
+      files.cwmPath ? fs.readFile(files.cwmPath) : Promise.resolve(undefined)
+    ])
+    return {
+      kind: 'assets',
+      appearances: new Uint8Array(appearances),
+      catalog,
+      cwm: cwm ? new Uint8Array(cwm) : undefined
+    }
+  }
   const [dat, spr, cwm] = await Promise.all([
     fs.readFile(files.datPath),
     fs.readFile(files.sprPath),
     files.cwmPath ? fs.readFile(files.cwmPath) : Promise.resolve(undefined)
   ])
   return {
+    kind: 'dat',
     dat: new Uint8Array(dat),
     spr: new Uint8Array(spr),
     cwm: cwm ? new Uint8Array(cwm) : undefined
   }
 })
+
+/** Read one sprite sheet from an assets folder (path is confined to that folder). */
+ipcMain.handle('assets:readSheet', async (_event, payload: { dir: string; file: string }) => {
+  const root = resolve(payload.dir)
+  const target = resolve(root, payload.file)
+  if (target !== root && !target.startsWith(root + sep)) {
+    throw new Error('Sprite sheet path escapes the assets folder')
+  }
+  return new Uint8Array(await fs.readFile(target))
+})
+
+ipcMain.handle(
+  'client:saveAssets',
+  async (
+    _event,
+    payload: {
+      dir: string
+      targetDir?: string
+      appearances: Uint8Array
+      catalog: string
+      sheets: Array<{ file: string; data: Uint8Array }>
+    }
+  ) => {
+    const targetDir = payload.targetDir ?? payload.dir
+    const assetsDir = resolveClient(payload.dir)
+    const sourceFolder = 'error' in assetsDir ? undefined : (assetsDir.assetsDir ?? payload.dir)
+    const folder = targetDir !== payload.dir ? targetDir : (sourceFolder ?? payload.dir)
+    await fs.mkdir(folder, { recursive: true })
+    if (sourceFolder && resolve(sourceFolder) !== resolve(folder)) {
+      // "Save as" into a new folder: copy the untouched sheets so the result is complete.
+      await fs.cp(sourceFolder, folder, {
+        recursive: true,
+        filter: (file) => !file.includes('.spritework-backups')
+      })
+    }
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+    const backup = join(folder, '.spritework-backups', stamp)
+    await fs.mkdir(backup, { recursive: true })
+    const appearancesPath = join(folder, 'appearances.dat')
+    const catalogPath = join(folder, 'catalog-content.json')
+    for (const file of [appearancesPath, catalogPath, ...payload.sheets.map((sheet) => join(folder, sheet.file))]) {
+      if (existsSync(file)) await fs.copyFile(file, join(backup, basename(file)))
+    }
+    await fs.writeFile(appearancesPath, payload.appearances)
+    await fs.writeFile(catalogPath, payload.catalog, 'utf8')
+    for (const sheet of payload.sheets) await fs.writeFile(join(folder, sheet.file), sheet.data)
+    return { folder, backup, appearancesPath, catalogPath, sheets: payload.sheets.length }
+  }
+)
 
 ipcMain.handle(
   'client:save',

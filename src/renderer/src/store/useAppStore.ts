@@ -25,6 +25,9 @@ import { versionLabel } from '@shared/tibia/core/index.ts'
 import { applyLook, lookById } from '../lib/recolor'
 import { duplicateSpriteGroups, findSimilarSprites, unusedSpriteIds, type SimilarSprite } from '../lib/analysis'
 import { animationFrames, buildAnimationSheetsZip, buildClientZip, encodeApng, encodeGif } from '../lib/export'
+import { zipSync, strToU8 } from 'fflate'
+import { buildAssetsFromProject, isAssetsProject, openAssetsProject } from '@shared/tibia/assets/project.ts'
+import { parseCatalog } from '@shared/tibia/assets/sheets.ts'
 
 interface HistoryEntry {
   label: string
@@ -109,6 +112,7 @@ interface AppState {
   setRail: (rail: Rail) => void
   setTool: (tool: ToolId) => void
   openTool: (tool: ToolId) => void
+  ensureAssetsLoaded: () => Promise<void>
   setCategory: (category: ThingCategory) => void
   setSearch: (search: string) => void
   selectThing: (category: ThingCategory, id: number, openTab?: boolean) => void
@@ -167,6 +171,7 @@ interface AppState {
   importFromCompare: (category: ThingCategory, id: number) => void
 
   exportClientZip: (options?: { includeClient?: boolean; includeSprites?: boolean }) => Promise<void>
+  convertToAssets: (version?: number) => Promise<void>
   exportAnimation: (category: ThingCategory, id: number, format: 'gif' | 'apng', scale?: number) => Promise<void>
   exportSheetsZip: (category: ThingCategory) => Promise<void>
   exportCwm: (size: number) => Promise<void>
@@ -230,6 +235,25 @@ function toMeta(files: ClientFiles, project: Project, datSize: number, sprSize: 
     datSize,
     sprSize
   }
+}
+
+/** Open a Tibia 11+ assets folder from the bytes read by the main process. */
+function openAssets(files: ClientFiles, bytes: { appearances: Uint8Array; catalog: string }, onLoaded: () => void): Project {
+  const assetsDir = files.assetsDir ?? files.dir
+  return openAssetsProject({
+    dir: files.dir,
+    assetsDir,
+    catalogPath: files.catalogPath ?? files.sprPath,
+    appearancesPath: files.appearancesPath ?? files.datPath,
+    catalog: parseCatalog(bytes.catalog),
+    appearances: bytes.appearances,
+    loadSheet: (file) => window.api.client.readSheet(assetsDir, file) as Promise<Uint8Array>,
+    version: (() => {
+      const inferred = inferVersion(basename(files.dir))
+      return inferred && inferred >= 1100 ? inferred : 1287
+    })(),
+    onSheetLoaded: onLoaded
+  })
 }
 
 const initialTabs: Tab[] = [
@@ -332,6 +356,20 @@ export const useAppStore = create<AppState>((set, get) => ({
   openTool: (toolId) => {
     set({ toolId })
     get().setRail('tools')
+    void get().ensureAssetsLoaded()
+  },
+
+  ensureAssetsLoaded: async () => {
+    const project = get().project
+    if (!isAssetsProject(project) || project.archive.fullyLoaded) return
+    if (get().loading) return
+    set({ loading: 'Cargando hojas de sprites…' })
+    try {
+      await project.ensureAllSprites((done, total) => set({ loading: `Cargando hojas (${done}/${total})…` }))
+    } finally {
+      set({ loading: null })
+      get().bump()
+    }
   },
 
   setCategory: (category) => {
@@ -409,10 +447,19 @@ export const useAppStore = create<AppState>((set, get) => ({
         return
       }
       set({ loading: 'Leyendo archivos…' })
-      const bytes = (await window.api.client.read(files)) as { dat: Uint8Array; spr: Uint8Array; cwm?: Uint8Array }
-      set({ loading: 'Analizando Tibia.dat y Tibia.spr…' })
-      await waitFrame()
-      const project = Project.open(bytes.dat, bytes.spr)
+      const bytes = (await window.api.client.read(files)) as
+        | { kind: 'dat'; dat: Uint8Array; spr: Uint8Array; cwm?: Uint8Array }
+        | { kind: 'assets'; appearances: Uint8Array; catalog: string; cwm?: Uint8Array }
+      let project: Project
+      if (bytes.kind === 'assets') {
+        set({ loading: 'Analizando appearances.dat y catalog-content.json…' })
+        await waitFrame()
+        project = openAssets(files, bytes, () => get().bump())
+      } else {
+        set({ loading: 'Analizando Tibia.dat y Tibia.spr…' })
+        await waitFrame()
+        project = Project.open(bytes.dat, bytes.spr)
+      }
       if (bytes.cwm) {
         set({ loading: 'Cargando sprites en alta resolución…' })
         await waitFrame()
@@ -422,7 +469,12 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (inferred && (inferred === project.version || project.sameSignatureVersions.includes(inferred))) {
         project.version = inferred
       }
-      const meta = toMeta(files, project, bytes.dat.byteLength, bytes.spr.byteLength)
+      const meta = toMeta(
+        files,
+        project,
+        bytes.kind === 'assets' ? bytes.appearances.byteLength : bytes.dat.byteLength,
+        bytes.kind === 'assets' ? bytes.catalog.length : bytes.spr.byteLength
+      )
       set({
         project,
         meta,
@@ -621,6 +673,24 @@ export const useAppStore = create<AppState>((set, get) => ({
     const { project, meta } = get()
     if (!project || !meta) return
     try {
+      if (isAssetsProject(project)) {
+        set({ loading: 'Preparando hojas de sprites…' })
+        await project.prepareSave()
+        set({ loading: 'Compilando appearances.dat…' })
+        await waitFrame()
+        const result = project.compileAssets()
+        set({ loading: 'Guardando assets…' })
+        const res = (await window.api.client.saveAssets({
+          dir: meta.dir,
+          appearances: result.appearances,
+          catalog: result.catalog,
+          sheets: result.sheets
+        })) as { folder: string; backup: string; sheets: number }
+        project.markSaved(result.appearances)
+        set({ dirty: false, loading: null })
+        get().notify(`Assets guardados: ${res.sheets} hoja(s) nueva(s). Backup en ${basename(res.backup)}`, 'success')
+        return
+      }
       set({ loading: 'Compilando cliente…' })
       await waitFrame()
       const result = project.compile()
@@ -641,9 +711,24 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   saveAs: async (dir) => {
-    const { project } = get()
+    const { project, meta } = get()
     if (!project) return
     try {
+      if (isAssetsProject(project)) {
+        set({ loading: 'Preparando hojas de sprites…' })
+        await project.prepareSave()
+        const result = project.compileAssets()
+        const res = (await window.api.client.saveAssets({
+          dir: meta?.dir ?? dir,
+          targetDir: dir,
+          appearances: result.appearances,
+          catalog: result.catalog,
+          sheets: result.sheets
+        })) as { folder: string; backup: string; sheets: number }
+        set({ loading: null, saveAsOpen: false })
+        get().notify(`Assets exportados a ${res.folder}`, 'success')
+        return
+      }
       set({ loading: 'Compilando cliente…' })
       await waitFrame()
       const result = project.compile()
@@ -1186,14 +1271,19 @@ export const useAppStore = create<AppState>((set, get) => ({
         get().notify(files.error, 'error')
         return
       }
-      const bytes = (await window.api.client.read(files)) as { dat: Uint8Array; spr: Uint8Array }
-      const other = Project.open(bytes.dat, bytes.spr)
+      const bytes = (await window.api.client.read(files)) as
+        | { kind: 'dat'; dat: Uint8Array; spr: Uint8Array }
+        | { kind: 'assets'; appearances: Uint8Array; catalog: string }
+      const other =
+        bytes.kind === 'assets' ? openAssets(files, bytes, () => get().bump()) : Project.open(bytes.dat, bytes.spr)
       const datDiff = diffDat(project.dat, other.dat)
       const spriteDiff = diffSprites(project.spr, other.spr)
+      const otherSize = bytes.kind === 'assets' ? bytes.appearances.byteLength : bytes.dat.byteLength
+      const otherSprSize = bytes.kind === 'assets' ? bytes.catalog.length : bytes.spr.byteLength
       set({
         compare: {
           project: other,
-          meta: toMeta(files, other, bytes.dat.byteLength, bytes.spr.byteLength),
+          meta: toMeta(files, other, otherSize, otherSprSize),
           datDiff,
           spriteDiff
         },
@@ -1235,6 +1325,37 @@ export const useAppStore = create<AppState>((set, get) => ({
     const { project, meta } = get()
     if (!project || !meta) return
     try {
+      if (isAssetsProject(project)) {
+        set({ loading: 'Preparando hojas…' })
+        await project.prepareSave()
+        const result = project.compileAssets()
+        const files: Record<string, Uint8Array> = {
+          'appearances.dat': result.appearances,
+          'catalog-content.json': strToU8(result.catalog)
+        }
+        const rewritten = new Map(result.sheets.map((sheet) => [sheet.file, sheet.data]))
+        const all = project.source.catalog.sheets
+        let done = 0
+        for (const sheet of all) {
+          const data =
+            rewritten.get(sheet.file) ??
+            (await (window.api.client.readSheet(project.source.assetsDir, sheet.file) as Promise<Uint8Array>))
+          files[sheet.file] = data
+          done++
+          if (done % 20 === 0) set({ loading: `Empaquetando hojas (${done}/${all.length})…` })
+        }
+        for (const sheet of result.sheets) files[sheet.file] = sheet.data
+        const zipped = zipSync(files, { level: 1 })
+        const saved = (await window.api.dialog.saveFile({
+          title: 'Guardar assets como ZIP',
+          defaultPath: `${meta.name}-assets.zip`,
+          filters: [{ name: 'ZIP', extensions: ['zip'] }],
+          data: zipped
+        })) as { canceled: boolean }
+        set({ loading: null })
+        if (!saved.canceled) get().notify(`ZIP exportado (${Object.keys(files).length} archivos)`, 'success')
+        return
+      }
       set({ loading: 'Empaquetando cliente…' })
       await waitFrame()
       const result = buildClientZip(project, {
@@ -1253,6 +1374,38 @@ export const useAppStore = create<AppState>((set, get) => ({
     } catch (error) {
       set({ loading: null })
       get().notify(`Error al exportar ZIP: ${(error as Error).message}`, 'error')
+    }
+  },
+
+  convertToAssets: async (version = 1287) => {
+    const { project } = get()
+    if (!project) return
+    if (isAssetsProject(project)) {
+      get().notify('Este cliente ya usa assets 11+.', 'info')
+      return
+    }
+    try {
+      set({ loading: 'Convirtiendo a assets 11+…' })
+      await waitFrame()
+      const result = await buildAssetsFromProject(project, {
+        version,
+        onProgress: (done, total) => set({ loading: `Convirtiendo a assets 11+ (${done}/${total})…` })
+      })
+      const saved = (await window.api.dialog.saveFiles({
+        title: 'Guardar carpeta de assets 11+',
+        files: [
+          { name: 'appearances.dat', data: result.appearances },
+          { name: 'catalog-content.json', data: new TextEncoder().encode(result.catalog) },
+          ...result.sheets
+        ]
+      })) as { canceled: boolean; dir?: string }
+      set({ loading: null })
+      if (!saved.canceled) {
+        get().notify(`Assets 11+ exportados: ${result.sheets.length} hojas y ${result.spriteCount} sprites`, 'success')
+      }
+    } catch (error) {
+      set({ loading: null })
+      get().notify(`Error al convertir: ${(error as Error).message}`, 'error')
     }
   },
 

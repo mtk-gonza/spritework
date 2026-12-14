@@ -75,6 +75,11 @@ export class Project {
     return versionLabel(this.version);
   }
 
+  /** True for projects backed by a Tibia 11+ `.assets` folder. */
+  get isAssets(): boolean {
+    return false;
+  }
+
   /** Other versions whose files carry the same dat signature (same layout). */
   get sameSignatureVersions(): number[] {
     return versionsBySignature(this.dat.signature, 'dat').filter((v) => v !== this.version);

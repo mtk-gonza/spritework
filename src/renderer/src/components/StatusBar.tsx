@@ -28,9 +28,19 @@ export function StatusBar() {
           <span className="ml-auto hidden items-center gap-2 lg:flex">
             {project && (
               <>
-                <span>dat: {project.features.datFormat}</span>
-                <span>·</span>
-                <span>{project.features.extended ? 'extended' : 'clásico'}</span>
+                {project.isAssets ? (
+                  <>
+                    <span>assets: appearances.dat</span>
+                    <span>·</span>
+                    <span>sheets</span>
+                  </>
+                ) : (
+                  <>
+                    <span>dat: {project.features.datFormat}</span>
+                    <span>·</span>
+                    <span>{project.features.extended ? 'extended' : 'clásico'}</span>
+                  </>
+                )}
                 {project.features.transparency && <span>· alpha</span>}
                 {project.features.frameGroups && <span>· frame groups</span>}
               </>

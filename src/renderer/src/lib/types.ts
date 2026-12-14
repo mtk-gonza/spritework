@@ -1,9 +1,13 @@
 export interface ClientFiles {
+  kind: 'dat' | 'assets'
   dir: string
   datPath: string
   sprPath: string
   cwmPath?: string
   exePath?: string
+  assetsDir?: string
+  appearancesPath?: string
+  catalogPath?: string
 }
 
 export interface RecentEntry {
