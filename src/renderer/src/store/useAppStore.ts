@@ -28,6 +28,7 @@ import { animationFrames, buildAnimationSheetsZip, buildClientZip, encodeApng, e
 import { zipSync, strToU8 } from 'fflate'
 import { buildAssetsFromProject, isAssetsProject, openAssetsProject } from '@shared/tibia/assets/project.ts'
 import { parseCatalog } from '@shared/tibia/assets/sheets.ts'
+import { addServerItemsForAll, readOtb, writeOtb, type OtbFile } from '@shared/tibia/otb/otb.ts'
 
 interface HistoryEntry {
   label: string
@@ -107,6 +108,8 @@ interface AppState {
   itemXml: ItemsXmlDocument | null
   itemXmlPath: string | null
   itemNames: Record<number, string>
+  otb: OtbFile | null
+  otbPath: string | null
   compare: CompareState | null
 
   setRail: (rail: Rail) => void
@@ -178,6 +181,9 @@ interface AppState {
 
   openItemsXml: () => Promise<void>
   saveItemsXml: () => Promise<void>
+  openOtb: () => Promise<void>
+  saveOtb: () => Promise<void>
+  addMissingServerItems: () => number
   setServerItemName: (id: number, name: string) => void
   addServerItem: (id: number, name: string) => void
   removeServerItem: (id: number) => void
@@ -329,6 +335,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   itemXml: null,
   itemXmlPath: null,
   itemNames: {},
+  otb: null,
+  otbPath: null,
   compare: null,
 
   setRail: (rail) => {
@@ -1514,12 +1522,62 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
+  openOtb: async () => {
+    try {
+      const result = (await window.api.dialog.openFile({
+        title: 'Abrir items.otb del servidor',
+        filters: [{ name: 'items.otb', extensions: ['otb'] }]
+      })) as { canceled: boolean; path?: string; data?: Uint8Array }
+      if (result.canceled || !result.data) return
+      const file = readOtb(result.data)
+      set({ otb: file, otbPath: result.path ?? null })
+      get().notify(
+        `items.otb cargado: ${file.items.length.toLocaleString('es')} items · OTB ${file.version.major}.${file.version.minor}.${file.version.build}`,
+        'success'
+      )
+    } catch (error) {
+      get().notify(`No se pudo leer items.otb: ${(error as Error).message}`, 'error')
+    }
+  },
+
+  saveOtb: async () => {
+    const { otb, otbPath } = get()
+    if (!otb) {
+      get().notify('Primero abre un items.otb', 'error')
+      return
+    }
+    try {
+      const data = writeOtb(otb)
+      const saved = (await window.api.dialog.saveFile({
+        title: 'Guardar items.otb',
+        defaultPath: otbPath ?? 'items.otb',
+        filters: [{ name: 'items.otb', extensions: ['otb'] }],
+        data
+      })) as { canceled: boolean; path?: string }
+      if (!saved.canceled) {
+        if (saved.path) set({ otbPath: saved.path })
+        get().notify(`items.otb guardado (${otb.items.length.toLocaleString('es')} items)`, 'success')
+      }
+    } catch (error) {
+      get().notify(`No se pudo guardar items.otb: ${(error as Error).message}`, 'error')
+    }
+  },
+
+  addMissingServerItems: () => {
+    const { otb, project, itemNames } = get()
+    if (!otb || !project) return 0
+    const entries = project.list('item').map((thing) => ({ clientId: thing.id, name: itemNames[thing.id] }))
+    const added = addServerItemsForAll(otb, entries)
+    set({ otb: { ...otb, items: [...otb.items] } })
+    get().notify(`${added} items del servidor añadidos a items.otb`, 'success')
+    return added
+  },
+
   setServerItemName: (id, name) => {
     const { itemXml } = get()
     if (!itemXml) return
     const item = itemXml.byId.get(id)
     if (!item) return
-    item.name = name
     item.attributes.name = name
     if (item.fromId && item.toId) {
       for (let i = item.fromId; i <= item.toId; i++) {

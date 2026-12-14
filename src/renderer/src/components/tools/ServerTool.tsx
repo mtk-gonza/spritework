@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react'
-import { FileSpreadsheet, FolderOpen, Save, Server, Trash2, Upload } from 'lucide-react'
+import { Database, FileSpreadsheet, FolderOpen, PlusCircle, Save, Server, Trash2, Upload } from 'lucide-react'
 import { itemAttribute } from '@shared/tibia/core/index.ts'
+import { clientIdsMissingFromOtb, clientIdsUnknownToClient } from '@shared/tibia/otb/otb.ts'
 import { useAppStore } from '../../store/useAppStore'
 import { Badge, Button, Field, NumberInput, Section, TextInput } from '../ui'
 
@@ -11,6 +12,11 @@ export function ServerTool() {
   const itemNames = useAppStore((s) => s.itemNames)
   const openItemsXml = useAppStore((s) => s.openItemsXml)
   const saveItemsXml = useAppStore((s) => s.saveItemsXml)
+  const otb = useAppStore((s) => s.otb)
+  const otbPath = useAppStore((s) => s.otbPath)
+  const openOtb = useAppStore((s) => s.openOtb)
+  const saveOtb = useAppStore((s) => s.saveOtb)
+  const addMissingServerItems = useAppStore((s) => s.addMissingServerItems)
   const setServerItemName = useAppStore((s) => s.setServerItemName)
   const addServerItem = useAppStore((s) => s.addServerItem)
   const removeServerItem = useAppStore((s) => s.removeServerItem)
@@ -47,10 +53,53 @@ export function ServerTool() {
     return showAll ? filtered : filtered.slice(0, 250)
   }, [itemXml, query, showAll])
 
+  const otbStats = useMemo(() => {
+    if (!project || !otb) return null
+    const clientIds = project.list('item').map((thing) => thing.id)
+    const missing = clientIdsMissingFromOtb(otb, clientIds).length
+    const unknown = clientIdsUnknownToClient(otb, clientIds).length
+    return { total: otb.items.length, missing, unknown, mapped: clientIds.length - missing }
+  }, [project, otb])
+
   if (!project) return null
 
   return (
     <div className="flex flex-col gap-4 p-4">
+      <div className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-surface px-3 py-2.5">
+        <Database className="size-4 text-accent-2" />
+        <span className="text-[12px] font-medium text-fg">
+          {otb
+            ? `${otb.items.length.toLocaleString('es')} items · OTB ${otb.version.major}.${otb.version.minor}.${otb.version.build}`
+            : 'Sin items.otb'}
+        </span>
+        {otb && <Badge tone="accent">{otb.version.description || 'items.otb'}</Badge>}
+        <span className="truncate text-[10.5px] text-dim">{otbPath ?? 'Abre items.otb para mapear ids de servidor y cliente'}</span>
+        <div className="ml-auto flex gap-2">
+          <Button size="sm" onClick={() => void openOtb()}>
+            <FolderOpen className="size-3.5" /> Abrir OTB
+          </Button>
+          <Button size="sm" disabled={!otb} onClick={() => void saveOtb()}>
+            <Save className="size-3.5" /> Guardar OTB
+          </Button>
+          <Button
+            size="sm"
+            variant="subtle"
+            disabled={!otb || !otbStats || !otbStats.missing}
+            onClick={() => addMissingServerItems()}
+          >
+            <PlusCircle className="size-3.5" /> Añadir faltantes ({otbStats?.missing ?? 0})
+          </Button>
+        </div>
+      </div>
+
+      {otbStats && (
+        <div className="grid gap-2 sm:grid-cols-4">
+          <Card label="Items en OTB" value={otbStats.total} />
+          <Card label="Mapeados" value={otbStats.mapped} tone="good" />
+          <Card label="Faltan en OTB" value={otbStats.missing} tone={otbStats.missing ? 'warn' : undefined} />
+          <Card label="Sobran en OTB" value={otbStats.unknown} tone={otbStats.unknown ? 'warn' : undefined} />
+        </div>
+      )}
       <div className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-surface px-3 py-2.5">
         <FileSpreadsheet className="size-4 text-accent-2" />
         <span className="text-[12px] font-medium text-fg">{itemXml ? `${itemXml.items.length} entradas` : 'Sin items.xml'}</span>
